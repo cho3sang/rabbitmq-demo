@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pika
 
-from rabbitmq import DEFAULT_DEAD_LETTER_QUEUE, RabbitMQ
+from rabbitmq import DEFAULT_DEAD_LETTER_QUEUE, RETRY_COUNT_HEADER, RabbitMQ
 
 
 class FakeChannel:
@@ -25,6 +25,8 @@ class RabbitMQClientTests(unittest.TestCase):
         client = RabbitMQ.__new__(RabbitMQ)
         client.connection = SimpleNamespace(is_open=True, add_callback_threadsafe=MagicMock())
         client.channel = FakeChannel()
+        client.max_message_retries = 3
+        client.message_retry_delay = 5.0
         return client, client.channel
 
     def test_declare_queue_configures_dead_letter_queue(self) -> None:
@@ -70,20 +72,49 @@ class RabbitMQClientTests(unittest.TestCase):
         callback.assert_called_once_with(channel, method, None, b"hello")
         channel.basic_ack.assert_called_once_with(delivery_tag=123)
 
-    def test_consume_nacks_failed_callback_without_requeue_by_default(self) -> None:
+    def consume_with_failing_callback(self, client, channel):
+        client.consume("jobs", MagicMock(side_effect=RuntimeError("processing failed")))
+        return channel.basic_consume.call_args.kwargs["on_message_callback"]
+
+    def test_failed_message_is_scheduled_for_retry_before_it_is_acked(self) -> None:
         client, channel = self.make_client()
+        wrapped_callback = self.consume_with_failing_callback(client, channel)
+        order = MagicMock()
+        order.attach_mock(channel.basic_publish, "publish")
+        order.attach_mock(channel.basic_ack, "ack")
+        properties = pika.BasicProperties(message_id="m-1", headers={"source": "test"})
 
-        def failing_callback(channel, method, properties, body):
-            raise RuntimeError("processing failed")
+        wrapped_callback(channel, SimpleNamespace(delivery_tag=456), properties, b"bad message")
 
-        client.consume("jobs", failing_callback)
-        wrapped_callback = channel.basic_consume.call_args.kwargs["on_message_callback"]
-        method = SimpleNamespace(delivery_tag=456)
+        self.assertEqual([call[0] for call in order.mock_calls], ["publish", "ack"])
+        kwargs = channel.basic_publish.call_args.kwargs
+        self.assertEqual(kwargs["routing_key"], "jobs.retry")
+        self.assertEqual(kwargs["body"], b"bad message")
+        self.assertEqual(kwargs["properties"].headers, {"source": "test", RETRY_COUNT_HEADER: 1})
+        self.assertEqual(kwargs["properties"].message_id, "m-1")
+        self.assertEqual(kwargs["properties"].expiration, "5000")
+        channel.basic_nack.assert_not_called()
 
-        with self.assertRaises(RuntimeError):
-            wrapped_callback(channel, method, None, b"bad message")
+    def test_message_is_dead_lettered_after_last_retry(self) -> None:
+        client, channel = self.make_client()
+        wrapped_callback = self.consume_with_failing_callback(client, channel)
+        properties = pika.BasicProperties(headers={RETRY_COUNT_HEADER: 3})
+
+        wrapped_callback(channel, SimpleNamespace(delivery_tag=456), properties, b"bad message")
 
         channel.basic_nack.assert_called_once_with(delivery_tag=456, requeue=False)
+        channel.basic_publish.assert_not_called()
+        channel.basic_ack.assert_not_called()
+
+    def test_original_is_not_acked_if_retry_cannot_be_published(self) -> None:
+        client, channel = self.make_client()
+        wrapped_callback = self.consume_with_failing_callback(client, channel)
+        channel.basic_publish.side_effect = pika.exceptions.AMQPConnectionError()
+
+        with self.assertRaises(pika.exceptions.AMQPConnectionError):
+            wrapped_callback(channel, SimpleNamespace(delivery_tag=456), None, b"bad message")
+
+        channel.basic_ack.assert_not_called()
 
     def test_constructor_retries_connection(self) -> None:
         fake_connection = MagicMock()

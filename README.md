@@ -7,7 +7,7 @@ This project is meant to demonstrate backend and systems fundamentals clearly:
 - asynchronous service-to-service communication
 - durable queues and persistent messages
 - consumer acknowledgements and requeue behavior
-- dead-letter queue handling for failed messages
+- delayed retries for failed messages, then a dead-letter queue
 - competing consumer workers for parallel processing
 - connection retry with exponential backoff
 - unit tests and GitHub Actions CI
@@ -28,7 +28,7 @@ The implementation includes a few patterns that are useful beyond a toy example:
 
 - durable queues plus persistent messages for safer delivery
 - `basic_ack` and `basic_nack` handling in the consumer
-- failed messages can be routed to `test_queue.dlq`
+- failed messages wait in `test_queue.retry`, are tried again, and move to `test_queue.dlq` after the last retry
 - `basic_qos(prefetch_count=1)` for fair task dispatch
 - `WORKER_COUNT` support for running multiple competing consumers
 - retry and heartbeat settings to make startup and long-running consumers more reliable
@@ -48,7 +48,8 @@ The implementation includes a few patterns that are useful beyond a toy example:
 2. `publisher.py` sends a message to `test_queue`.
 3. `consumer.py` listens to that queue and processes messages asynchronously.
 4. The consumer acknowledges successful messages so RabbitMQ can remove them from the queue.
-5. If processing fails, the message is negatively acknowledged and routed to the dead-letter queue.
+5. If processing fails, the worker keeps running. The message waits in the retry queue and is tried again, up to three times by default.
+6. If the last retry also fails, the message is routed to the dead-letter queue.
 
 ## Prerequisites
 
@@ -117,6 +118,12 @@ Run the unit tests locally:
 python3 -m unittest discover -s tests -v
 ```
 
+The integration test needs a running broker:
+
+```bash
+RABBITMQ_INTEGRATION=1 python3 -m unittest discover -s tests -v
+```
+
 The repository also includes a GitHub Actions workflow that compiles the Python files and runs the test suite on every push and pull request to `main`.
 
 ## RabbitMQ Management UI
@@ -137,14 +144,16 @@ The client reads connection settings from environment variables and falls back t
 - `RABBITMQ_HEARTBEAT` default `60`
 - `RABBITMQ_CONNECT_RETRIES` default `5`
 - `RABBITMQ_RETRY_DELAY` default `1.0` as the base delay before exponential backoff
+- `RABBITMQ_MESSAGE_RETRIES` default `3`, how many times a failed message is retried
+- `RABBITMQ_MESSAGE_RETRY_DELAY` default `5.0`, seconds to wait before each retry
 - `RABBITMQ_QUEUE` default `test_queue`
 - `RABBITMQ_DLQ` default `test_queue.dlq`
 - `WORKER_COUNT` default `1`
 
 ## Notes and Limitations
 
-- If the consumer callback raises an exception, the message is negatively acknowledged without requeueing so RabbitMQ can route it to the dead-letter queue.
-- In a production system, this would usually be paired with retry limits, observability, and replay tooling.
+- Delivery is at-least-once. The retry copy is published before the original is acknowledged, so a crash between the two can process a message twice. Real handlers should be safe to run twice.
+- In a production system, this would usually be paired with observability and tooling to replay dead-lettered messages.
 - If RabbitMQ reports that `test_queue` already exists with different arguments, reset the local broker with `docker compose down` and then `docker compose up -d`.
 - This demo is intentionally small and focused on message broker fundamentals rather than a full multi-service application.
 - The project is free to run locally and does not require paid cloud resources.
